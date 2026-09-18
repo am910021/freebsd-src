@@ -70,6 +70,7 @@
 
 #define FUSB_VSAFE0V_MS		650
 #define FUSB_ROLE_RETRY_MS	50
+#define FUSB_CABLE_RETRY_MS	250
 
 enum fusb_cc_state {
 	FUSB_CC_OPEN,
@@ -86,6 +87,7 @@ struct fusb302_softc {
 	struct mtx	state_mtx;
 	struct task	state_task;
 	struct callout	state_callout;
+	struct timeout_task cable_retry_task;
 	device_t	orientation_switch;
 	device_t	role_switch;
 	regulator_t	vbus_supply;
@@ -386,6 +388,17 @@ fusb_handle_togdone(struct fusb302_softc *sc)
 		active_switch = FUSB_CC2_PU_MEASURE;
 	} else {
 		sc->invalid_count++;
+		if ((cc1 == FUSB_CC_OPEN && cc2 == FUSB_CC_RA) ||
+		    (cc1 == FUSB_CC_RA && cc2 == FUSB_CC_OPEN)) {
+			/* A cable without a sink must not busy-loop TOGDONE. */
+			if (sc->invalid_count == 1)
+				device_printf(sc->dev,
+				    "powered cable without sink; waiting for Rd\n");
+			taskqueue_enqueue_timeout(taskqueue_thread,
+			    &sc->cable_retry_task,
+			    MAX(1, hz * FUSB_CABLE_RETRY_MS / 1000));
+			return (0);
+		}
 		device_printf(sc->dev,
 		    "rejected TOGSS orientation=%s "
 		    "cc1=%s cc2=%s togss=0x%02x invalid=%d\n",
@@ -442,6 +455,18 @@ fusb_fail(struct fusb302_softc *sc, const char *where, int error)
 	    where, error);
 	fusb_schedule_state(sc, false, -1);
 	(void)fusb_write(sc, FUSB_RESET, FUSB_SW_RESET);
+}
+
+static void
+fusb_cable_retry(void *arg, int pending)
+{
+	struct fusb302_softc *sc;
+	int error;
+
+	sc = arg;
+	error = fusb_start_toggle(sc);
+	if (error != 0)
+		fusb_fail(sc, "cable-only retry", error);
 }
 
 static void
@@ -688,6 +713,8 @@ fusb302_attach(device_t dev)
 	mtx_init(&sc->state_mtx, "fusb302 state", NULL, MTX_DEF);
 	TASK_INIT(&sc->state_task, 0, fusb_state_task, sc);
 	callout_init(&sc->state_callout, 1);
+	TIMEOUT_TASK_INIT(taskqueue_thread, &sc->cable_retry_task, 0,
+	    fusb_cable_retry, sc);
 	sc->irq_rid = 0;
 	sc->irq_res = bus_alloc_resource_any(dev, SYS_RES_IRQ, &sc->irq_rid,
 	    0);
@@ -719,6 +746,7 @@ fusb302_detach(device_t dev)
 	config_intrhook_drain(&sc->init_hook);
 	if (sc->irq_cookie != NULL)
 		bus_teardown_intr(dev, sc->irq_res, sc->irq_cookie);
+	taskqueue_drain_timeout(taskqueue_thread, &sc->cable_retry_task);
 	callout_drain(&sc->state_callout);
 	taskqueue_drain(taskqueue_thread, &sc->state_task);
 	if (sc->role_switch != NULL && sc->orientation_switch != NULL)
