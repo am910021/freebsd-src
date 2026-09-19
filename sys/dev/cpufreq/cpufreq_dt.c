@@ -35,6 +35,7 @@
 #include <sys/rman.h>
 #include <sys/kernel.h>
 #include <sys/module.h>
+#include <sys/syslog.h>
 #include <sys/cpu.h>
 #include <sys/cpuset.h>
 #include <sys/smp.h>
@@ -97,13 +98,13 @@ cpufreq_dt_get_regulator(struct cpufreq_dt_softc *sc)
 	error = regulator_get_by_ofw_property(sc->dev, node, "cpu-supply",
 	    &sc->reg);
 	if (error == 0) {
-		device_printf(sc->dev, "Found cpu-supply\n");
+		device_log(sc->dev, LOG_INFO, "Found cpu-supply\n");
 		return (0);
 	}
 	error = regulator_get_by_ofw_property(sc->dev, node, "cpu0-supply",
 	    &sc->reg);
 	if (error == 0)
-		device_printf(sc->dev, "Found cpu0-supply\n");
+		device_log(sc->dev, LOG_INFO, "Found cpu0-supply\n");
 	return (error);
 }
 
