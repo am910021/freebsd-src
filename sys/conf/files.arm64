@@ -689,6 +689,7 @@ arm64/rockchip/rk3588_timer.c			optional fdt soc_rockchip_rk3588
 arm64/rockchip/rk3588_hdmi_qp.c		optional fdt rk3588_hdmi_qp soc_rockchip_rk3588
 arm64/rockchip/rk3588_hdptx_phy.c		optional fdt rk3588_hdptx_phy soc_rockchip_rk3588
 arm64/rockchip/rk3588_vop2.c		optional fdt rk3588_vop2 soc_rockchip_rk3588
+arm64/rockchip/rk3588_dp.c			optional fdt rk3588_dp soc_rockchip_rk3588
 arm64/rockchip/rk3588_power.c			optional fdt soc_rockchip_rk3588
 arm64/rockchip/rk3588_rng.c			optional fdt soc_rockchip_rk3588
 arm64/rockchip/rk3588_scmi.c			optional fdt scmi soc_rockchip_rk3588

@@ -14,6 +14,7 @@
 #include <sys/module.h>
 #include <sys/rman.h>
 #include <sys/rwlock.h>
+#include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -38,6 +39,7 @@
 
 #include "rk3588_power.h"
 #include "rk3588_hdmi_mode.h"
+#include "rk3588_dp_video.h"
 
 #define RK3588_VOP2_VERSION		0x40176786u
 
@@ -223,6 +225,10 @@ struct rk3588_vop2_drm_fb {
 
 struct rk3588_vop2_softc {
 	device_t	dev;
+	struct sx	dp_test_lock;
+	clk_t		dp_test_clocks[4];
+	unsigned	dp_test_clock_mask;
+	bool		dp_test_active;
 	struct resource	*mem;
 	struct resource	*irq;
 	void		*irq_cookie;
@@ -1294,6 +1300,8 @@ rk3588_vop2_get_mode(struct rk3588_vop2_softc *sc)
 {
 	int error;
 
+	if (sc->dp_test_active)
+		return (EBUSY);
 	error = rk3588_hdmi_qp_get_mode(0, &sc->mode);
 	if (error != 0)
 		return (error);
@@ -1363,6 +1371,176 @@ rk3588_vop2_mod(struct rk3588_vop2_softc *sc, uint32_t reg,
 
 	current = bus_read_4(sc->mem, reg);
 	bus_write_4(sc->mem, reg, (current & ~mask) | (value & mask));
+}
+
+static int
+rk3588_vop2_dp_stop_locked(struct rk3588_vop2_softc *sc)
+{
+	unsigned i;
+	int error;
+
+	if (sc->dp_test_active) {
+		bus_write_4(sc->mem, 0x0c4, (1u << 22) | (1u << 6));
+		rk3588_vop2_mod(sc, 0xe00, 1u << 31, 1u << 31);
+		bus_write_4(sc->mem, VOP2_REG_CFG_DONE, (1u << 15) | (1u << 18) | 4);
+		for (i = 0; i < 2000; i++) {
+			if ((bus_read_4(sc->mem, 0x0cc) & (1u << 6)) != 0)
+				break;
+			DELAY(50);
+		}
+		if (i == 2000)
+			return (ETIMEDOUT); /* Keep clocks until VP2 acknowledges standby. */
+		rk3588_vop2_mod(sc, VOP2_DSP_IF_EN, 0, 1);
+		sc->dp_test_active = false;
+	}
+	/* Keep register-bus clocks for the existing shared VOP interrupt handler. */
+	if ((sc->dp_test_clock_mask & 8) != 0) {
+		error = clk_disable(sc->dp_test_clocks[3]);
+		if (error != 0)
+			return (error);
+		sc->dp_test_clock_mask &= ~8u;
+	}
+	return (0);
+}
+
+int
+rk3588_vop2_dp_colorbar(int enable)
+{
+	static const char *names[] = { "aclk", "hclk", "pclk_vop", "dclk_vp2" };
+	const struct rk3588_dp_test_mode *m;
+	const char *stage;
+	struct rk3588_vop2_softc *sc;
+	clk_t src, source_mux, output_mux, gpll;
+	uint64_t rate;
+	uint32_t hact, vact, hstart, vstart;
+	unsigned i;
+	int error;
+
+	sc = rk3588_vop2_sc;
+	m = rk3588_dp_test_mode(enable);
+	if (sc == NULL || (enable != 0 && m == NULL))
+		return (ENXIO);
+	sx_xlock(&sc->dp_test_lock);
+	stage = "validation";
+	if (!enable) {
+		error = rk3588_vop2_dp_stop_locked(sc);
+		goto out;
+	}
+	if (sc->dp_test_active) {
+		error = EBUSY;
+		goto out;
+	}
+	if (sc->configured || (SYSCON_READ_4(sc->grf, RK3588_GRF_SOC_STATUS1) &
+	    RK3588_HDMI0_HPD) != 0) {
+		error = EBUSY; /* The diagnostic does not take over an HDMI scanout. */
+		goto out;
+	}
+	stage = "power";
+	error = rk3588_power_domain_enable_by_node(sc->dev, ofw_bus_get_node(sc->dev));
+	if (error != 0)
+		goto out;
+	stage = "clock lookup";
+	for (i = 0; i < nitems(names); i++) {
+		if (sc->dp_test_clocks[i] == NULL) {
+			error = clk_get_by_ofw_name(sc->dev, 0, names[i], &sc->dp_test_clocks[i]);
+			if (error != 0)
+				goto fail;
+		}
+	}
+	stage = "clock route";
+	src = source_mux = output_mux = gpll = NULL;
+	error = clk_get_by_name(sc->dev, "dclk_vop2_src", &src);
+	if (error == 0)
+		error = clk_get_by_name(sc->dev, "gpll", &gpll);
+	if (error == 0)
+		error = clk_get_parent(src, &source_mux);
+	if (error == 0)
+		error = clk_get_parent(sc->dp_test_clocks[3], &output_mux);
+	if (error == 0)
+		error = clk_set_parent_by_clk(source_mux, gpll);
+	if (error == 0)
+		error = clk_set_parent_by_clk(output_mux, src);
+	if (output_mux != NULL)
+		clk_release(output_mux);
+	if (source_mux != NULL)
+		clk_release(source_mux);
+	if (gpll != NULL)
+		clk_release(gpll);
+	if (src != NULL)
+		clk_release(src);
+	if (error == 0) {
+		stage = "clock rate";
+		error = clk_set_freq(sc->dp_test_clocks[3], m->clock, 0);
+	}
+	if (error == 0)
+		error = clk_get_freq(sc->dp_test_clocks[3], &rate);
+	if (error != 0 || rate != m->clock) {
+		error = error != 0 ? error : ERANGE;
+		goto fail;
+	}
+	stage = "clock enable";
+	for (i = 0; i < nitems(names); i++) {
+		if ((sc->dp_test_clock_mask & (1u << i)) != 0)
+			continue;
+		error = clk_enable(sc->dp_test_clocks[i]);
+		if (error != 0)
+			goto fail;
+		sc->dp_test_clock_mask |= 1u << i;
+	}
+	hstart = m->htotal - m->width - m->hfront;
+	vstart = m->vtotal - m->height - m->vfront;
+	hact = (hstart << 16) | (hstart + m->width);
+	vact = (vstart << 16) | (vstart + m->height);
+	/* VP2 only: hardware color bars require no framebuffer or DMA window. */
+	bus_write_4(sc->mem, 0x0c0, 0xffff0000);
+	bus_write_4(sc->mem, 0x0c4, 0xffffffff);
+	bus_write_4(sc->mem, 0xe00, (1u << 31) | 15);
+	bus_write_4(sc->mem, 0xe0c, 0x0a); /* Quad-pixel core and DP output. */
+	bus_write_4(sc->mem, 0xe48, (m->htotal << 16) | m->hsync);
+	bus_write_4(sc->mem, 0xe4c, hact);
+	bus_write_4(sc->mem, 0xe50, (m->vtotal << 16) | m->vsync);
+	bus_write_4(sc->mem, 0xe54, vact);
+	bus_write_4(sc->mem, 0xe34, hact);
+	bus_write_4(sc->mem, 0xe38, vact);
+	bus_write_4(sc->mem, 0xe3c, VOP2_POST_SCALE_1TO1);
+	bus_write_4(sc->mem, 0xe40, 0);
+	bus_write_4(sc->mem, 0xe30,
+	    ((VOP2_VP0_BG_DELAY_PIXELS + m->width / 2 - 1) << 16) | m->hsync);
+	bus_write_4(sc->mem, 0x6e8, VOP2_VP0_BG_DELAY);
+	bus_write_4(sc->mem, 0xe2c, 0x3ff);
+	bus_write_4(sc->mem, 0xe08, 1);
+	rk3588_vop2_mod(sc, VOP2_OVL_CTRL, 0, 4);
+	rk3588_vop2_mod(sc, VOP2_DSP_IF_EN, (2u << 12) | 1, (3u << 12) | 1);
+	rk3588_vop2_mod(sc, VOP2_DSP_IF_POL, (1u << 28) | (3u << 8),
+	    (1u << 28) | (7u << 8));
+	sc->dp_test_active = true;
+	bus_write_4(sc->mem, VOP2_REG_CFG_DONE, (1u << 15) | (1u << 18) | 4);
+	rk3588_vop2_mod(sc, 0xe00, 0, 1u << 31);
+	bus_write_4(sc->mem, VOP2_REG_CFG_DONE, (1u << 15) | (1u << 18) | 4);
+	stage = "frame-start";
+	for (i = 0; i < 2000; i++) {
+		if ((bus_read_4(sc->mem, 0x0cc) & 0x21) != 0)
+			break;
+		DELAY(50);
+	}
+	if (i == 2000) {
+		error = ETIMEDOUT;
+		goto fail;
+	}
+	device_printf(sc->dev, "VP2 DP0 %ux%u colorbar DCLK=%ju Hz frame=%#x\n",
+	    m->width, m->height, (uintmax_t)rate, bus_read_4(sc->mem, 0x0cc));
+	device_printf(sc->dev, "VP2 DP0 ctrl=%#x clock=%#x interface=%#x polarity=%#x\n",
+	    bus_read_4(sc->mem, 0xe00), bus_read_4(sc->mem, 0xe0c),
+	    bus_read_4(sc->mem, VOP2_DSP_IF_EN), bus_read_4(sc->mem, VOP2_DSP_IF_POL));
+	error = 0;
+	goto out;
+fail:
+	device_printf(sc->dev, "VP2 DP0 colorbar failed stage=%s error=%d clocks=%#x\n",
+	    stage, error, sc->dp_test_clock_mask);
+	(void)rk3588_vop2_dp_stop_locked(sc);
+out:
+	sx_xunlock(&sc->dp_test_lock);
+	return (error);
 }
 
 static int
@@ -2298,6 +2476,7 @@ rk3588_vop2_attach(device_t dev)
 	if (error != 0)
 		device_printf(dev, "Cannot establish deferred configuration: %d\n",
 		    error);
+	sx_init(&sc->dp_test_lock, "rk3588 VP2 test");
 	rk3588_vop2_sc = sc;
 	return (0);
 }

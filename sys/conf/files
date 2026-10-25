@@ -3254,6 +3254,7 @@ dev/usb/usb_hub_acpi.c		optional uacpi acpi
 dev/usb/usb_if.m		optional usb
 dev/usb/typec/fusb302.c		optional fdt iicbus usb fusb302
 dev/usb/typec/typec_switch_if.m	optional fdt usb
+dev/usb/typec/typec_mux_if.m	optional fdt usb
 dev/usb/typec/usb_role_switch_if.m optional fdt usb
 dev/usb/usb_lookup.c		optional usb
 dev/usb/usb_mbuf.c		optional usb

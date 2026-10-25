@@ -19,4 +19,10 @@ enum usb_role {
 	USB_ROLE_DEVICE,
 };
 
+enum typec_mux_mode {
+	TYPEC_MUX_USB,
+	TYPEC_MUX_DP_C,
+	TYPEC_MUX_DP_D,
+};
+
 #endif /* _DEV_USB_TYPEC_USB_TYPEC_H_ */

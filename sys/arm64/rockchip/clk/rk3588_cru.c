@@ -127,6 +127,9 @@
 #define	SUSPEND_CLK_USB3OTG1		406
 #define	REF_CLK_USB3OTG1		407
 #define	PCLK_HDMITX0			528
+#define	PCLK_DP0			471
+#define	PCLK_VO0_ROOT			487
+#define	CLK_AUX16M_0			695
 #define	CLK_HDMITX0_EARC		529
 #define	CLK_HDMITX0_REF			530
 #define	PCLK_HDMITX1			531
@@ -223,6 +226,7 @@
 #define	CLK_PCIE1L1_PIPE		688
 
 #define	SRST_P_TSADC			86
+#define	SRST_DP0			437
 #define	SRST_TSADC			87
 #define	SRST_M_I2S0_8CH_TX		42
 #define	SRST_M_I2S0_8CH_RX		43
@@ -389,6 +393,10 @@ static struct rk_clk rk3588_clks[] = {
 	    RK3588_CLKSEL_CON(128), 13, 2),
 	MUX(0, "pclk_vo1_root_sel", mux_150m_100m_24m_p, 0,
 	    RK3588_CLKSEL_CON(129), 2, 2),
+	MUX(0, "pclk_vo0_root_sel", mux_100m_50m_24m_p, 0,
+	    RK3588_CLKSEL_CON(116), 10, 2),
+	CDIV(0, "clk_aux16m_0_div", "gpll", 0,
+	    RK3588_CLKSEL_CON(117), 0, 8),
 	MUX(0, "clk_bus_timer_root_sel", mux_24m_100m_p, 0,
 	    RK3588_CLKSEL_CON(60), 2, 1),
 	COMP(0, "clk_hdmitx0_earc_sel", gpll_cpll_p, 0,
@@ -558,6 +566,9 @@ static struct rk_cru_gate rk3588_gates[] = {
 	GATE(CLK_GMAC_125M, "clk_gmac_125m", "clk_gmac_125m_sel", RK3588_CLKGATE_CON(35), 5),
 	GATE(CLK_GMAC_50M, "clk_gmac_50m", "clk_gmac_50m_sel", RK3588_CLKGATE_CON(35), 6),
 	GATE(ACLK_HDCP1_ROOT, "aclk_hdcp1_root", "aclk_hdcp1_root_sel", RK3588_CLKGATE_CON(59), 0),
+	GATE(PCLK_VO0_ROOT, "pclk_vo0_root", "pclk_vo0_root_sel", RK3588_CLKGATE_CON(55), 3),
+	GATE(PCLK_DP0, "pclk_dp0", "pclk_vo0_root", RK3588_CLKGATE_CON(56), 4),
+	GATE(CLK_AUX16M_0, "clk_aux16m_0", "clk_aux16m_0_div", RK3588_CLKGATE_CON(56), 2),
 	GATE(HCLK_VO1_ROOT, "hclk_vo1_root", "hclk_vo1_root_sel", RK3588_CLKGATE_CON(59), 2),
 	GATE(PCLK_VO1_ROOT, "pclk_vo1_root", "pclk_vo1_root_sel", RK3588_CLKGATE_CON(59), 4),
 	GATE(HCLK_VO1, "hclk_vo1", "hclk_vo1_root", RK3588_CLKGATE_CON(59), 9),
@@ -683,6 +694,7 @@ static const struct rk_cru_reset rk3588_resets[] = {
 	{ SRST_B_EMMC, RK3588_SOFTRST_CON(31), 7 },
 	{ SRST_T_EMMC, RK3588_SOFTRST_CON(31), 8 },
 	{ SRST_A_USB_BIU, RK3588_SOFTRST_CON(42), 2 },
+	{ SRST_DP0, RK3588_SOFTRST_CON(56), 8 },
 	{ SRST_H_USB_BIU, RK3588_SOFTRST_CON(42), 3 },
 	{ SRST_A_USB3OTG0, RK3588_SOFTRST_CON(42), 4 },
 	{ SRST_A_USB3OTG1, RK3588_SOFTRST_CON(42), 7 },

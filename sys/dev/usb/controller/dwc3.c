@@ -106,6 +106,8 @@ struct snps_dwc3_softc {
 	phy_t			usb3_phy;
 	bool			usb2_phy_enabled;
 	bool			usb3_phy_enabled;
+	bool			usb3_paused;
+	uint32_t		usb3_pipe_saved;
 #endif
 };
 
@@ -632,6 +634,9 @@ snps_dwc3_start_host(struct snps_dwc3_softc *sc)
 	error = snps_dwc3_attach_xhci(sc->dev);
 	if (error == 0) {
 		sc->role = USB_ROLE_HOST;
+#ifdef FDT
+		sc->usb3_paused = false;
+#endif
 		return (0);
 	}
 
@@ -643,7 +648,7 @@ fail:
 }
 
 static int
-snps_dwc3_bus_has_devices(struct snps_dwc3_softc *sc)
+snps_dwc3_bus_has_devices_locked(struct snps_dwc3_softc *sc, bool superspeed_only)
 {
 	struct usb_bus *bus;
 	uint8_t index;
@@ -651,28 +656,32 @@ snps_dwc3_bus_has_devices(struct snps_dwc3_softc *sc)
 
 	bus = &sc->sc.sc_bus;
 	found = false;
-	USB_BUS_LOCK(bus);
+	mtx_assert(&bus->bus_mtx, MA_OWNED);
 	if (bus->devices != NULL) {
 		for (index = USB_ROOT_HUB_ADDR + 1;
 		    index < bus->devices_max; index++) {
-			if (bus->devices[index] != NULL) {
+			if (bus->devices[index] != NULL && (!superspeed_only ||
+			    usbd_get_speed(bus->devices[index]) >= USB_SPEED_SUPER)) {
 				found = true;
 				break;
 			}
 		}
 	}
-	USB_BUS_UNLOCK(bus);
 	return (found);
 }
 
 static int
 snps_dwc3_stop_host(struct snps_dwc3_softc *sc)
 {
+	bool busy;
 	int error;
 
 	if (sc->role != USB_ROLE_HOST)
 		return (0);
-	if (snps_dwc3_bus_has_devices(sc))
+	USB_BUS_LOCK(&sc->sc.sc_bus);
+	busy = snps_dwc3_bus_has_devices_locked(sc, false);
+	USB_BUS_UNLOCK(&sc->sc.sc_bus);
+	if (busy)
 		return (EBUSY);
 	error = snps_dwc3_detach_xhci(sc->dev);
 	if (error != 0)
@@ -712,6 +721,63 @@ snps_dwc3_set_role(device_t dev, enum usb_role role)
 	sx_xunlock(&sc->role_sx);
 	return (error);
 }
+
+#ifdef FDT
+static int
+snps_dwc3_set_superspeed(device_t dev, bool enable)
+{
+	struct snps_dwc3_softc *sc;
+	uint32_t pipe;
+	int error;
+
+	sc = device_get_softc(dev);
+	if (!sc->role_switch || sc->usb3_phy == NULL)
+		return (EOPNOTSUPP);
+	sx_xlock(&sc->role_sx);
+	bus_topo_lock();
+	error = 0;
+	if (sc->role != USB_ROLE_HOST) {
+		error = EBUSY;
+		goto out;
+	}
+	if (enable == !sc->usb3_paused)
+		goto out;
+	if (!enable) {
+		USB_BUS_LOCK(&sc->sc.sc_bus);
+		if (snps_dwc3_bus_has_devices_locked(sc, true)) {
+			USB_BUS_UNLOCK(&sc->sc.sc_bus);
+			error = EBUSY;
+			goto out;
+		}
+		pipe = DWC3_READ(sc, DWC3_GUSB3PIPECTL0);
+		/* Leave USB2 running while its independent USB3 PHY is released. */
+		DWC3_WRITE(sc, DWC3_GUSB3PIPECTL0, pipe |
+		    DWC3_GUSB3PIPECTL0_PHYSOFTRST | DWC3_GUSB3PIPECTL0_SUSPENDUSB3);
+		USB_BUS_UNLOCK(&sc->sc.sc_bus);
+		error = phy_disable(sc->usb3_phy);
+		if (error != 0) {
+			DWC3_WRITE(sc, DWC3_GUSB3PIPECTL0, pipe);
+			goto out;
+		}
+		sc->usb3_pipe_saved = pipe;
+		sc->usb3_phy_enabled = false;
+		sc->usb3_paused = true;
+	} else {
+		error = phy_enable(sc->usb3_phy);
+		if (error != 0)
+			goto out;
+		sc->usb3_phy_enabled = true;
+		DWC3_WRITE(sc, DWC3_GUSB3PIPECTL0, sc->usb3_pipe_saved);
+		sc->usb3_paused = false;
+	}
+	device_printf(dev, "SuperSpeed %s; USB2 host retained\n",
+	    enable ? "restored" : "paused");
+out:
+	bus_topo_unlock();
+	sx_xunlock(&sc->role_sx);
+	return (error);
+}
+#endif
 
 static int
 snps_dwc3_probe_common(device_t dev)
@@ -1031,6 +1097,7 @@ static device_method_t snps_dwc3_fdt_methods[] = {
 	DEVMETHOD(device_attach,	snps_dwc3_fdt_attach),
 	DEVMETHOD(device_detach,	snps_dwc3_fdt_detach),
 	DEVMETHOD(usb_role_switch_set,	snps_dwc3_set_role),
+	DEVMETHOD(usb_role_switch_superspeed, snps_dwc3_set_superspeed),
 
 	DEVMETHOD_END
 };

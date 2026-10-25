@@ -605,9 +605,13 @@ rk3588_power_domain_enable_internal(device_t consumer, uint32_t domain_id,
 			break;
 		DELAY(10);
 	}
-	if (i == 1000)
+	if (i == 1000) {
 		device_printf(consumer, "timed out enabling %s power domain\n",
 		    pd->name);
+		rk3588_power_unmap(cookie);
+		rk3588_power_qos_free(&qos_state);
+		return (ETIMEDOUT);
+	}
 
 	rk3588_power_unmap(cookie);
 	rk3588_power_qos_restore(consumer, &qos_state);

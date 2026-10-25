@@ -8,8 +8,10 @@
 #include <sys/bus.h>
 #include <sys/errno.h>
 #include <sys/kernel.h>
+#include <sys/lock.h>
 #include <sys/module.h>
 #include <sys/rman.h>
+#include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -26,11 +28,13 @@
 #include <dev/extres/syscon/syscon.h>
 
 #include <dev/usb/typec/usb_typec.h>
+#include <arm64/rockchip/rk3588_usbdp_dp.h>
 
 #include "phydev_if.h"
 #include "phynode_if.h"
 #include "syscon_if.h"
 #include "typec_switch_if.h"
+#include "typec_mux_if.h"
 
 #define	RK3588_USBDP_DIAG	"RK3588-DIAG V803 usbdp"
 
@@ -42,6 +46,10 @@
 #define	 RK3588_UDPHY_CMN_TYPEC_NORMAL		0x000000c0
 #define	 RK3588_UDPHY_CMN_TYPEC_REVERSE	0x00000030
 #define	RK3588_UDPHY_CMN_ANA_LCPLL_DONE		0x0350
+#define	RK3588_UDPHY_CMN_DP_LINK			0x028c
+#define	RK3588_UDPHY_CMN_SSC			0x02d0
+#define	RK3588_UDPHY_CMN_ANA_ROPLL_DONE		0x0354
+#define	RK3588_UDPHY_CMN_DP_RSTN			0x038c
 #define	 RK3588_UDPHY_CMN_ANA_LCPLL_LOCK_DONE	(1u << 7)
 #define	 RK3588_UDPHY_CMN_ANA_LCPLL_AFC_DONE	(1u << 6)
 #define	RK3588_UDPHY_TRSV_LN0_MON_RX_CDR_DONE	0x0b84
@@ -70,6 +78,7 @@ struct rk3588_usbdp_regseq {
 
 struct rk3588_usbdp_softc {
 	device_t	dev;
+	struct sx	io_lock;
 	phandle_t	node;
 	struct resource	*mem;
 	struct syscon	*u2phy_grf;
@@ -87,6 +96,13 @@ struct rk3588_usbdp_softc {
 	uint32_t	clocks_enabled;
 	bool		typec;
 	bool		flip;
+	bool		dp_active;
+	bool		dp_shared;
+	bool		usb_active;
+	unsigned	dp_route;
+	unsigned	dp_pll_status;
+	unsigned	dp_rate;
+	int		dp_hpd;
 };
 
 static char *rk3588_usbdp_clk_names[] = {
@@ -370,9 +386,28 @@ rk3588_usbdp_enable_clocks(struct rk3588_usbdp_softc *sc)
 static int
 rk3588_usbdp_hw_disable(struct rk3588_usbdp_softc *sc)
 {
+	const struct rk3588_usbdp_grf_reg *usb3otg_cfg;
 	int error, first_error, i;
 
 	first_error = 0;
+	/* Isolate the USB3 port before stopping its shared high-speed PHY. */
+	if (sc->enabled) {
+		usb3otg_cfg = sc->id ? &rk3588_usbdp_usb3otg1_cfg :
+		    &rk3588_usbdp_usb3otg0_cfg;
+		rk3588_usbdp_grf_write(sc->usb_grf, usb3otg_cfg, true);
+	}
+	if (sc->dp_active && sc->enabled) {
+		rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_LANE_MUX_AND_EN,
+		    RK3588_UDPHY_CMN_DP_LANE_EN_ALL, 0);
+		rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_DP_RSTN, 0x0c, 0);
+		error = SYSCON_WRITE_4(sc->vo_grf, sc->id ? 8 : 0, 0x0fff0000);
+		if (error != 0)
+			first_error = error;
+	}
+	sc->dp_pll_status = 0;
+	sc->dp_rate = 0;
+	sc->dp_hpd = 0;
+	sc->dp_route = 0;
 	for (i = RK3588_USBDP_PHY_MAX_CLOCKS - 1; i >= 0; i--) {
 		if ((sc->clocks_enabled & (1u << i)) == 0)
 			continue;
@@ -418,6 +453,58 @@ rk3588_usbdp_hw_disable(struct rk3588_usbdp_softc *sc)
 	return (first_error);
 }
 
+/* Add/remove DP without resetting the independent USB3 PLL or lanes. */
+static int
+rk3588_usbdp_dp_release(struct rk3588_usbdp_softc *sc)
+{
+	int error;
+
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_LANE_MUX_AND_EN,
+	    RK3588_UDPHY_CMN_DP_LANE_EN_ALL, 0);
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_DP_RSTN, 0x0c, 0);
+	error = SYSCON_WRITE_4(sc->vo_grf, sc->id ? 8 : 0, 0x0fff0000);
+	sc->dp_pll_status = sc->dp_rate = sc->dp_route = 0;
+	sc->dp_hpd = 0;
+	return (error);
+}
+
+static int
+rk3588_usbdp_dp_prepare(struct rk3588_usbdp_softc *sc)
+{
+	int error;
+
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_DP_RSTN, 0x0c, 8);
+	DELAY(1);
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_DP_LINK, 0x60, 0);
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_SSC, 2, 0);
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_DP_RSTN, 4, 4);
+	error = rk3588_usbdp_wait_set(sc, RK3588_UDPHY_CMN_ANA_ROPLL_DONE,
+	    3, "dp-ropll");
+	if (error != 0)
+		return (error);
+	sc->dp_pll_status = rk3588_usbdp_pma_read(sc,
+	    RK3588_UDPHY_CMN_ANA_ROPLL_DONE);
+	sc->dp_route = rk3588_usbdp_dp_route(sc->flip, sc->dp_shared);
+	error = SYSCON_WRITE_4(sc->vo_grf, sc->id ? 8 : 0,
+	    0x03ff0000 | sc->dp_route);
+	if (error != 0)
+		return (error);
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_LANE_MUX_AND_EN,
+	    RK3588_UDPHY_CMN_DP_LANE_EN_ALL,
+	    rk3588_usbdp_dp_mask(sc->flip, sc->dp_shared));
+	if (!sc->dp_shared)
+		rk3588_usbdp_grf_write(sc->usb_grf,
+		    sc->id ? &rk3588_usbdp_usb3otg1_cfg : &rk3588_usbdp_usb3otg0_cfg,
+		    true);
+	sc->dp_rate = 162000;
+	DELAY(10000);
+	device_printf(sc->dev, "DP pin %c prepared orientation=%s "
+	    "route=%#x ROPLL=%#x USB3=%s\n", sc->dp_shared ? 'D' : 'C',
+	    sc->flip ? "reverse" : "normal", sc->dp_route,
+	    sc->dp_pll_status, sc->dp_shared ? "retained" : "off");
+	return (0);
+}
+
 static int
 rk3588_usbdp_hw_init(struct rk3588_usbdp_softc *sc)
 {
@@ -444,7 +531,7 @@ rk3588_usbdp_hw_init(struct rk3588_usbdp_softc *sc)
 	DELAY(10000);
 
 	rk3588_usbdp_grf_write(sc->usbdpphy_grf,
-	    &rk3588_usbdp_rx_lfps, true);
+	    &rk3588_usbdp_rx_lfps, !sc->dp_active);
 	rk3588_usbdp_grf_write(sc->usbdpphy_grf,
 	    &rk3588_usbdp_low_pwrn, true);
 	if (!sc->typec)
@@ -470,7 +557,9 @@ rk3588_usbdp_hw_init(struct rk3588_usbdp_softc *sc)
 	lane_mux = 0;
 	cdr_reg = RK3588_UDPHY_TRSV_LN0_MON_RX_CDR_DONE;
 	cdr_name = "lane0-cdr";
-	if (sc->typec) {
+	if (sc->dp_active) {
+		lane_mux = RK3588_UDPHY_CMN_DP_LANE_MUX_ALL;
+	} else if (sc->typec) {
 		lane_mux = sc->flip ? RK3588_UDPHY_CMN_TYPEC_REVERSE :
 		    RK3588_UDPHY_CMN_TYPEC_NORMAL;
 		if (sc->flip) {
@@ -485,6 +574,13 @@ rk3588_usbdp_hw_init(struct rk3588_usbdp_softc *sc)
 	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_LANE_MUX_AND_EN,
 	    RK3588_UDPHY_CMN_DP_LANE_MUX_ALL |
 	    RK3588_UDPHY_CMN_DP_LANE_EN_ALL, lane_mux);
+	if (sc->dp_active) {
+		error = rk3588_usbdp_dp_prepare(sc);
+		if (error != 0)
+			goto fail;
+		sc->enabled = true;
+		return (0);
+	}
 
 	error = rk3588_usbdp_deassert_reset(sc, 0, "init");
 	if (error != 0)
@@ -523,12 +619,27 @@ static int
 rk3588_usbdp_enable(struct phynode *phynode, bool enable)
 {
 	struct rk3588_usbdp_softc *sc;
+	int error;
 
 	sc = device_get_softc(phynode_get_device(phynode));
-	if (!enable)
-		return (rk3588_usbdp_hw_disable(sc));
-
-	return (rk3588_usbdp_hw_init(sc));
+	sx_xlock(&sc->io_lock);
+	if (sc->dp_active) {
+		if (!sc->dp_shared || !sc->enabled)
+			error = EBUSY;
+		else {
+			rk3588_usbdp_grf_write(sc->usb_grf,
+			    sc->id ? &rk3588_usbdp_usb3otg1_cfg :
+			    &rk3588_usbdp_usb3otg0_cfg, !enable);
+			sc->usb_active = enable;
+			error = 0;
+		}
+	} else {
+		error = enable ? rk3588_usbdp_hw_init(sc) : rk3588_usbdp_hw_disable(sc);
+		if (error == 0)
+			sc->usb_active = enable;
+	}
+	sx_xunlock(&sc->io_lock);
+	return (error);
 }
 
 static int
@@ -564,7 +675,7 @@ DEFINE_CLASS_1(rk3588_usbdp_phynode, rk3588_usbdp_phynode_class,
     phynode_usb_class);
 
 static int
-rk3588_usbdp_set_orientation(device_t dev,
+rk3588_usbdp_set_orientation_locked(device_t dev,
     enum typec_orientation orientation)
 {
 	struct rk3588_usbdp_softc *sc;
@@ -593,6 +704,212 @@ rk3588_usbdp_set_orientation(device_t dev,
 	if (bootverbose)
 		device_printf(sc->dev, "%s Type-C orientation=%d\n",
 		    RK3588_USBDP_DIAG, orientation);
+	return (0);
+}
+
+static int
+rk3588_usbdp_set_mux_locked(device_t dev, enum typec_mux_mode mode)
+{
+	struct rk3588_usbdp_softc *sc;
+	int error;
+
+	sc = device_get_softc(dev);
+	if (!sc->typec || sc->vo_grf == NULL)
+		return (EOPNOTSUPP);
+	if (mode == TYPEC_MUX_USB) {
+		if (!sc->dp_active)
+			return (0);
+		error = sc->dp_shared && sc->usb_active ?
+		    rk3588_usbdp_dp_release(sc) : rk3588_usbdp_hw_disable(sc);
+		if (error == 0) {
+			sc->dp_active = false;
+			sc->dp_shared = false;
+		}
+		return (error);
+	}
+	if (mode != TYPEC_MUX_DP_C && mode != TYPEC_MUX_DP_D)
+		return (EINVAL);
+	if (sc->dp_active)
+		return (sc->enabled && sc->dp_shared == (mode == TYPEC_MUX_DP_D) ?
+		    0 : EBUSY);
+	if (mode == TYPEC_MUX_DP_D) {
+		if (!sc->enabled || !sc->usb_active)
+			return (ENXIO);
+		sc->dp_active = sc->dp_shared = true;
+		error = rk3588_usbdp_dp_prepare(sc);
+		if (error != 0 && rk3588_usbdp_dp_release(sc) == 0)
+			sc->dp_active = sc->dp_shared = false;
+		return (error);
+	}
+	if (sc->enabled)
+		return (EBUSY);
+	sc->dp_active = true;
+	error = rk3588_usbdp_hw_init(sc);
+	if (error != 0 && rk3588_usbdp_hw_disable(sc) == 0)
+		sc->dp_active = false;
+	return (error);
+}
+
+static int
+rk3588_usbdp_set_hpd_locked(device_t dev, int level, int irq)
+{
+	struct rk3588_usbdp_softc *sc;
+	int error;
+
+	if ((level != 0 && level != 1) || (irq != 0 && irq != 1) ||
+	    (irq && !level))
+		return (EINVAL);
+	sc = device_get_softc(dev);
+	if (!sc->dp_active || !sc->enabled)
+		return (ENXIO);
+	if (irq) {
+		error = SYSCON_WRITE_4(sc->vo_grf, sc->id ? 8 : 0,
+		    rk3588_usbdp_hpd_word(0));
+		if (error != 0)
+			return (error);
+		DELAY(750);
+	}
+	error = SYSCON_WRITE_4(sc->vo_grf, sc->id ? 8 : 0,
+	    rk3588_usbdp_hpd_word(level));
+	if (error == 0)
+		sc->dp_hpd = level;
+	return (error);
+}
+
+static int
+rk3588_usbdp_set_orientation(device_t dev, enum typec_orientation orientation)
+{
+	struct rk3588_usbdp_softc *sc = device_get_softc(dev);
+	int error;
+
+	sx_xlock(&sc->io_lock);
+	error = rk3588_usbdp_set_orientation_locked(dev, orientation);
+	sx_xunlock(&sc->io_lock);
+	return (error);
+}
+
+static int
+rk3588_usbdp_set_mux(device_t dev, enum typec_mux_mode mode)
+{
+	struct rk3588_usbdp_softc *sc = device_get_softc(dev);
+	int error;
+
+	sx_xlock(&sc->io_lock);
+	error = rk3588_usbdp_set_mux_locked(dev, mode);
+	sx_xunlock(&sc->io_lock);
+	return (error);
+}
+
+static int
+rk3588_usbdp_set_hpd(device_t dev, int level, int irq)
+{
+	struct rk3588_usbdp_softc *sc = device_get_softc(dev);
+	int error;
+
+	sx_xlock(&sc->io_lock);
+	error = rk3588_usbdp_set_hpd_locked(dev, level, irq);
+	sx_xunlock(&sc->io_lock);
+	return (error);
+}
+
+unsigned
+rk3588_usbdp_dp_lane_count(device_t dev)
+{
+	struct rk3588_usbdp_softc *sc;
+	unsigned lanes;
+
+	if (dev == NULL || !device_is_attached(dev) ||
+	    !ofw_bus_is_compatible(dev, "rockchip,rk3588-usbdp-phy"))
+		return (0);
+	sc = device_get_softc(dev);
+	sx_xlock(&sc->io_lock);
+	lanes = sc->enabled && sc->dp_active ? (sc->dp_shared ? 2 : 4) : 0;
+	sx_xunlock(&sc->io_lock);
+	return (lanes);
+}
+
+int
+rk3588_usbdp_dp_set_rate(device_t dev, unsigned rate)
+{
+	struct rk3588_usbdp_softc *sc;
+	int error;
+
+	if (dev == NULL || !device_is_attached(dev) ||
+	    !ofw_bus_is_compatible(dev, "rockchip,rk3588-usbdp-phy"))
+		return (ENXIO);
+	if (rate != 162000 && rate != 270000 && rate != 540000)
+		return (EINVAL);
+	sc = device_get_softc(dev);
+	sx_xlock(&sc->io_lock);
+	if (!sc->dp_active || !sc->enabled || !sc->dp_hpd) {
+		error = ENXIO;
+		goto out;
+	}
+	sc->dp_rate = 0;
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_DP_RSTN, 4, 0);
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_DP_LINK, 0x60,
+	    rate == 540000 ? 0x40 : rate == 270000 ? 0x20 : 0);
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_SSC, 2, 0);
+	rk3588_usbdp_pma_update(sc, RK3588_UDPHY_CMN_DP_RSTN, 4, 4);
+	error = rk3588_usbdp_wait_set(sc, RK3588_UDPHY_CMN_ANA_ROPLL_DONE, 3,
+	    "dp-rate-ropll");
+	sc->dp_pll_status = rk3588_usbdp_pma_read(sc,
+	    RK3588_UDPHY_CMN_ANA_ROPLL_DONE);
+	if (error == 0)
+		sc->dp_rate = rate;
+out:
+	sx_xunlock(&sc->io_lock);
+	return (error);
+}
+
+int
+rk3588_usbdp_dp_set_drive(device_t dev, const uint8_t drive[4])
+{
+	/* Type-C calibration: valid (swing,pre) pairs in triangular order. */
+	static const uint8_t rbr_hbr[10][4] = {
+		{ 0x20, 0x10, 0x42, 0xe5 }, { 0x26, 0x14, 0x42, 0xe5 },
+		{ 0x29, 0x18, 0x42, 0xe5 }, { 0x2b, 0x1c, 0x43, 0xe7 },
+		{ 0x23, 0x10, 0x42, 0xe7 }, { 0x2a, 0x17, 0x43, 0xe7 },
+		{ 0x2b, 0x1a, 0x43, 0xe7 }, { 0x27, 0x10, 0x43, 0x67 },
+		{ 0x2b, 0x17, 0x43, 0xe7 }, { 0x29, 0x10, 0x43, 0xe7 },
+	};
+	static const uint8_t hbr2[10][4] = {
+		{ 0x21, 0x10, 0x42, 0xe5 }, { 0x26, 0x14, 0x42, 0xe5 },
+		{ 0x26, 0x16, 0x43, 0xe5 }, { 0x2a, 0x19, 0x43, 0xe7 },
+		{ 0x24, 0x10, 0x42, 0xe7 }, { 0x2a, 0x17, 0x43, 0xe7 },
+		{ 0x2b, 0x1a, 0x43, 0xe7 }, { 0x28, 0x10, 0x42, 0xe7 },
+		{ 0x2b, 0x17, 0x43, 0xe7 }, { 0x28, 0x10, 0x43, 0xe7 },
+	};
+	const uint8_t (*settings)[4];
+	struct rk3588_usbdp_softc *sc;
+	int index[4];
+	unsigned i, reg, lane;
+
+	if (dev == NULL || drive == NULL || !device_is_attached(dev) ||
+	    !ofw_bus_is_compatible(dev, "rockchip,rk3588-usbdp-phy"))
+		return (ENXIO);
+	for (i = 0; i < 4; i++) {
+		index[i] = rk3588_usbdp_rbr_drive_index(drive[i] & 3,
+		    (drive[i] >> 3) & 3);
+		if (index[i] < 0 || (drive[i] & 0xc0) != 0)
+			return (EINVAL);
+	}
+	sc = device_get_softc(dev);
+	sx_xlock(&sc->io_lock);
+	if (!sc->dp_active || !sc->enabled || !sc->dp_hpd || sc->dp_rate == 0) {
+		sx_xunlock(&sc->io_lock);
+		return (ENXIO);
+	}
+	settings = sc->dp_rate == 540000 ? hbr2 : rbr_hbr;
+	for (i = 0; i < (sc->dp_shared ? 2u : 4u); i++) {
+		lane = rk3588_usbdp_dp_lane(sc->flip, i);
+		rk3588_usbdp_pma_update(sc, 0x0854 + lane * 0x800, 2,
+		    sc->dp_rate == 540000 ? 0 : 2);
+		for (reg = 0; reg < 4; reg++)
+			rk3588_usbdp_pma_write(sc, 0x0810 + lane * 0x800 + reg * 4,
+			    settings[index[i]][reg]);
+	}
+	sx_xunlock(&sc->io_lock);
 	return (0);
 }
 
@@ -698,19 +1015,40 @@ rk3588_usbdp_attach(device_t dev)
 	phy_init.phynode_init_def.ofw_node = sc->node;
 	phy_init.std_param.usb_mode = PHY_USB_MODE_HOST;
 
+	sx_init(&sc->io_lock, "rk3588 USBDP IO");
 	phynode = phynode_usb_create(dev, &rk3588_usbdp_phynode_class,
 	    &phy_init);
 	if (phynode == NULL) {
 		device_printf(dev, "failed to create USBDP PHY\n");
+		sx_destroy(&sc->io_lock);
 		return (ENXIO);
 	}
 
 	if (phynode_usb_register(phynode) == NULL) {
 		device_printf(dev, "failed to register USBDP PHY\n");
+		sx_destroy(&sc->io_lock);
 		return (ENXIO);
 	}
 
 	sc->phynode = phynode;
+	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dp_hpd", CTLFLAG_RD, &sc->dp_hpd, 0, "Forwarded PD HPD level");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dp_active", CTLFLAG_RD, &sc->dp_active, 0, "DP PHY ownership");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dp_shared", CTLFLAG_RD, &sc->dp_shared, 0, "Pin D shares PHY with USB3");
+	SYSCTL_ADD_BOOL(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "usb_active", CTLFLAG_RD, &sc->usb_active, 0, "USB3 PHY consumer active");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dp_route", CTLFLAG_RD, &sc->dp_route, 0, "DP lane and AUX routing");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "dp_pll_status", CTLFLAG_RD, &sc->dp_pll_status, 0, "DP ROPLL status");
 	OF_device_register_xref(OF_xref_from_node(sc->node), dev);
 	return (0);
 }
@@ -736,6 +1074,8 @@ static device_method_t rk3588_usbdp_methods[] = {
 	DEVMETHOD(device_attach,	rk3588_usbdp_attach),
 	DEVMETHOD(phydev_map,		rk3588_usbdp_map),
 	DEVMETHOD(typec_switch_set,	rk3588_usbdp_set_orientation),
+	DEVMETHOD(typec_mux_set,		rk3588_usbdp_set_mux),
+	DEVMETHOD(typec_mux_hpd,		rk3588_usbdp_set_hpd),
 
 	DEVMETHOD_END
 };
