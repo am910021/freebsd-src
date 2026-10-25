@@ -196,7 +196,7 @@ Primary hardware references used for independently written BSD code:
 No Linux driver implementation was copied or relicensed. Existing FreeBSD
 DRM DP helpers are reused for training status/adjustment decoding.
 
-## Automatic native display (V2637)
+## Automatic native display (V2638)
 
 A connector with `freebsd,displayport-auto` opts into fixed5V PD and
 automatic pinC/D Configure; `hw.usb.fusb302.pd_enable=0` remains an
@@ -222,6 +222,8 @@ Root-only driver-owned framebuffer/register snapshots support validation
 without raw physical memory access; non-root readers obtain no data.
 V2636 tested both orientations, HDMI stop/recovery, full Type-C cleanup
 and quietemptyport, plusUSB3 read/write/hash/restore with4K30 console
-and receiver/nativeframebuffer pixel equality. V2637 adds shutdown
-quiesce and corrects legacy diagnostic descriptions; confirm reboot
-behavior before promoting it.
+and receiver/nativeframebuffer pixel equality. V2637 corrects legacy diagnostic descriptions. V2638 additionally hooks
+normal shutdown_pre_sync so quiesce runs while taskqueues can drain; the
+newbus shutdown method alone was not invoked on the tested arm64 reboot
+path. Panic shutdown skips scheduler-dependent waits. Final normal boot
+and shutdown evidence is recorded in the project validation notes.

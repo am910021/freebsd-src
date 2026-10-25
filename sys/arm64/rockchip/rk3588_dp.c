@@ -7,6 +7,7 @@
 #include <sys/param.h>
 #include <sys/bus.h>
 #include <sys/endian.h>
+#include <sys/eventhandler.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/module.h>
@@ -65,6 +66,7 @@ struct rk3588_dp_softc {
 	unsigned cr_rounds;
 	unsigned eq_rounds;
 	uint8_t link_status[6];
+	eventhandler_tag shutdown_tag;
 	struct timeout_task auto_task;
 	bool shutting_down;
 	bool auto_enabled;
@@ -79,6 +81,8 @@ struct rk3588_dp_softc {
 	uint8_t dpcd[16];
 	uint8_t edid[256];
 };
+
+static void rk3588_dp_shutdown_pre_sync(void *, int);
 
 static void
 rk3588_dp_aux_reset(struct rk3588_dp_softc *sc)
@@ -639,6 +643,8 @@ rk3588_dp_release(struct rk3588_dp_softc *sc)
 {
 	int i;
 
+	if (sc->shutdown_tag != NULL)
+		EVENTHANDLER_DEREGISTER(shutdown_pre_sync, sc->shutdown_tag);
 	if (sc->reset != NULL) {
 		(void)hwreset_assert(sc->reset);
 		hwreset_release(sc->reset);
@@ -781,6 +787,12 @@ rk3588_dp_attach(device_t dev)
 	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "video_regs",
 	    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 2,
 	    rk3588_dp_data_sysctl, "S,video_regs", "Video 300..330, PHYIF, CCTL, reset");
+	sc->shutdown_tag = EVENTHANDLER_REGISTER(shutdown_pre_sync,
+	    rk3588_dp_shutdown_pre_sync, sc, SHUTDOWN_PRI_FIRST);
+	if (sc->shutdown_tag == NULL) {
+		error = ENOMEM;
+		goto fail;
+	}
 	if (sc->auto_enabled) {
 		error = rk3588_usbdp_dp_register(sc->phy_dev, rk3588_dp_hpd_changed, sc);
 		if (error != 0)
@@ -804,6 +816,10 @@ rk3588_dp_shutdown(device_t dev)
 	int error;
 
 	sx_xlock(&sc->lock);
+	if (sc->shutting_down) {
+		sx_xunlock(&sc->lock);
+		return (0);
+	}
 	sc->shutting_down = true;
 	sc->auto_connected = false;
 	(void)taskqueue_cancel_timeout(taskqueue_thread, &sc->auto_task, NULL);
@@ -815,6 +831,16 @@ rk3588_dp_shutdown(device_t dev)
 	taskqueue_drain_timeout(taskqueue_thread, &sc->auto_task);
 	device_printf(dev, "display quiesced for shutdown: %d\n", error);
 	return (error);
+}
+
+static void
+rk3588_dp_shutdown_pre_sync(void *arg, int howto)
+{
+	struct rk3588_dp_softc *sc = arg;
+
+	/* Panic shutdown cannot wait for scheduler-dependent display work. */
+	if (panicstr == NULL)
+		(void)rk3588_dp_shutdown(sc->dev);
 }
 
 static device_method_t rk3588_dp_methods[] = {
