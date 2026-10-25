@@ -91,6 +91,8 @@ struct vt_driver;
 
 int vt_allocate(const struct vt_driver *, void *);
 int vt_deallocate(const struct vt_driver *, void *);
+/* Caller retains and serializes the active backend storage during reinit. */
+int vt_reinit(const struct vt_driver *, void *);
 
 typedef unsigned int	vt_axis_t;
 

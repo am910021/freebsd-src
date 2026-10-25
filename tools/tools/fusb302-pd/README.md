@@ -227,3 +227,18 @@ normal shutdown_pre_sync so quiesce runs while taskqueues can drain; the
 newbus shutdown method alone was not invoked on the tested arm64 reboot
 path. Panic shutdown skips scheduler-dependent waits. Final normal boot
 and shutdown evidence is recorded in the project validation notes.
+
+
+V2639 keeps the DP framebuffer registered when EDID selects a different
+supported resolution. Its DMA storage and stride stay fixed at the maximum
+size; only visible geometry changes. The explicit `vt_fb_reinit()` wrapper
+uses `vt_reinit()` for the currently active driver and softc, preserving
+its fallback backend and the existing terminal-resize/redraw lifecycle.
+It refuses a different VT owner, disabled VT, or graphics/busy windows;
+`vt_allocate()` retains its existing priority rules. This supports console
+mode changes, not DRM desktop mode setting or takeover from another display.
+
+Validation includes 4K30 -> 1080p60 -> 4K30 without detaching `/dev/fb0`,
+actual capture/framebuffer pixel comparison and USB3 read/hash coexistence.
+The shared VT code is also compiled for amd64; this is build coverage,
+not an x86 graphics/runtime validation claim.

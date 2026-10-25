@@ -3273,8 +3273,11 @@ vt_replace_backend(const struct vt_driver *drv, void *softc)
 		 * given driver.
 		 */
 
-		vd->vd_prev_driver = vd->vd_driver;
-		vd->vd_prev_softc = vd->vd_softc;
+		/* Reinitialization must not replace the saved fallback backend. */
+		if (vd->vd_driver != drv || vd->vd_softc != softc) {
+			vd->vd_prev_driver = vd->vd_driver;
+			vd->vd_prev_softc = vd->vd_softc;
+		}
 		vd->vd_driver = drv;
 		vd->vd_softc = softc;
 
@@ -3385,6 +3388,32 @@ vt_allocate(const struct vt_driver *drv, void *softc)
 
 	vt_replace_backend(drv, softc);
 
+	return (0);
+}
+
+int
+vt_reinit(const struct vt_driver *drv, void *softc)
+{
+	struct vt_window *vw;
+	int i;
+
+	if (!vty_enabled(VTY_VT) || drv == NULL)
+		return (EINVAL);
+	VT_LOCK(main_vd);
+	if (main_vd->vd_driver != drv || main_vd->vd_softc != softc) {
+		VT_UNLOCK(main_vd);
+		return (EPERM);
+	}
+	for (i = 0; i < VT_MAXWINDOWS; i++) {
+		vw = main_vd->vd_windows[i];
+		if (vw != NULL && (vw->vw_flags & (VWF_GRAPHICS | VWF_BUSY))) {
+			VT_UNLOCK(main_vd);
+			return (EBUSY);
+		}
+	}
+	VT_UNLOCK(main_vd);
+
+	vt_replace_backend(drv, softc);
 	return (0);
 }
 

@@ -35,6 +35,8 @@
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/ofw_bus_subr.h>
 #include <dev/videomode/videomode.h>
+#include <dev/vt/vt.h>
+#include <dev/vt/hw/fb/vt_fb.h>
 
 #include "syscon_if.h"
 
@@ -1416,6 +1418,7 @@ rk3588_vop2_dp_output(int enable, bool framebuffer)
 	clk_t src, source_mux, output_mux, gpll;
 	uint64_t rate;
 	uint32_t hact, vact, hstart, vstart;
+	u_int old_width, old_height;
 	unsigned i;
 	int error;
 
@@ -1445,10 +1448,16 @@ rk3588_vop2_dp_output(int enable, bool framebuffer)
 	if (framebuffer) {
 		if (sc->dp_fb_registered && (sc->fb_width != m->width ||
 		    sc->fb_height != m->height)) {
-			error = fbd_unregister(&sc->fb_info);
-			if (error != 0)
+			old_width = sc->fb_info.fb_width;
+			old_height = sc->fb_info.fb_height;
+			sc->fb_info.fb_width = m->width;
+			sc->fb_info.fb_height = m->height;
+			error = vt_fb_reinit(&sc->fb_info);
+			if (error != 0) {
+				sc->fb_info.fb_width = old_width;
+				sc->fb_info.fb_height = old_height;
 				goto out;
-			sc->dp_fb_registered = false;
+			}
 		}
 		sc->fb_width = m->width;
 		sc->fb_height = m->height;

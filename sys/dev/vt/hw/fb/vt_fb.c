@@ -579,6 +579,14 @@ vt_fb_detach(struct fb_info *info)
 	return (ret);
 }
 
+/* Refresh geometry without detaching the framebuffer or changing priority. */
+int
+vt_fb_reinit(struct fb_info *info)
+{
+
+	return (vt_reinit(&vt_fb_driver, info));
+}
+
 void
 vt_fb_suspend(struct vt_device *vd)
 {
