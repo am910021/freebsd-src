@@ -47,7 +47,7 @@ device		videomode		# EDID and video timing parser
 device		rk3588_hdmi_qp		# RK3588 DesignWare HDMI QP prerequisites
 device		rk3588_hdptx_phy	# RK3588 Samsung HDMI HDPTX PHY
 device		rk3588_vop2		# RK3588 VOP2 display controller
-device		rk3588_dp		# RK3588 DisplayPort AUX diagnostics
+device		rk3588_dp		# RK3588 DisplayPort controller
 
 # USB support
 device		rk_usb2phy		# Rockchip USB2PHY

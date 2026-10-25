@@ -12,6 +12,7 @@
 #include <sys/malloc.h>
 #include <sys/memdesc.h>
 #include <sys/module.h>
+#include <sys/priv.h>
 #include <sys/rman.h>
 #include <sys/rwlock.h>
 #include <sys/sx.h>
@@ -229,6 +230,7 @@ struct rk3588_vop2_softc {
 	clk_t		dp_test_clocks[4];
 	unsigned	dp_test_clock_mask;
 	bool		dp_test_active;
+	bool		dp_fb_registered;
 	struct resource	*mem;
 	struct resource	*irq;
 	void		*irq_cookie;
@@ -337,6 +339,7 @@ static int rk3588_vop2_drm_set_scanout(struct rk3588_vop2_softc *,
     bus_addr_t, uint32_t, uint32_t, uint32_t, bus_dma_tag_t, bus_dmamap_t,
     bool);
 static int rk3588_vop2_crtc_set_output(struct rk3588_vop2_softc *, bool);
+static void rk3588_vop2_fb_register(struct rk3588_vop2_softc *);
 
 static void
 rk3588_vop2_vblank_enable(struct rk3588_vop2_softc *sc)
@@ -1403,8 +1406,8 @@ rk3588_vop2_dp_stop_locked(struct rk3588_vop2_softc *sc)
 	return (0);
 }
 
-int
-rk3588_vop2_dp_colorbar(int enable)
+static int
+rk3588_vop2_dp_output(int enable, bool framebuffer)
 {
 	static const char *names[] = { "aclk", "hclk", "pclk_vop", "dclk_vp2" };
 	const struct rk3588_dp_test_mode *m;
@@ -1439,6 +1442,25 @@ rk3588_vop2_dp_colorbar(int enable)
 	error = rk3588_power_domain_enable_by_node(sc->dev, ofw_bus_get_node(sc->dev));
 	if (error != 0)
 		goto out;
+	if (framebuffer) {
+		if (sc->dp_fb_registered && (sc->fb_width != m->width ||
+		    sc->fb_height != m->height)) {
+			error = fbd_unregister(&sc->fb_info);
+			if (error != 0)
+				goto out;
+			sc->dp_fb_registered = false;
+		}
+		sc->fb_width = m->width;
+		sc->fb_height = m->height;
+		sc->fb_stride = RK3588_VOP2_FB_MAX_WIDTH * RK3588_VOP2_FB_BPP;
+		sc->fb_size = sc->fb_stride * RK3588_VOP2_FB_MAX_HEIGHT;
+		sc->fb_window_info = ((m->height - 1) << 16) | (m->width - 1);
+		if (sc->fb_tag == NULL) {
+			error = rk3588_vop2_fb_alloc(sc);
+			if (error != 0)
+				goto out;
+		}
+	}
 	stage = "clock lookup";
 	for (i = 0; i < nitems(names); i++) {
 		if (sc->dp_test_clocks[i] == NULL) {
@@ -1491,7 +1513,7 @@ rk3588_vop2_dp_colorbar(int enable)
 	vstart = m->vtotal - m->height - m->vfront;
 	hact = (hstart << 16) | (hstart + m->width);
 	vact = (vstart << 16) | (vstart + m->height);
-	/* VP2 only: hardware color bars require no framebuffer or DMA window. */
+	/* VP2 drives either the diagnostic pattern or the native console buffer. */
 	bus_write_4(sc->mem, 0x0c0, 0xffff0000);
 	bus_write_4(sc->mem, 0x0c4, 0xffffffff);
 	bus_write_4(sc->mem, 0xe00, (1u << 31) | 15);
@@ -1507,12 +1529,31 @@ rk3588_vop2_dp_colorbar(int enable)
 	bus_write_4(sc->mem, 0xe30,
 	    ((VOP2_VP0_BG_DELAY_PIXELS + m->width / 2 - 1) << 16) | m->hsync);
 	bus_write_4(sc->mem, 0x6e8, VOP2_VP0_BG_DELAY);
-	bus_write_4(sc->mem, 0xe2c, 0x3ff);
-	bus_write_4(sc->mem, 0xe08, 1);
-	rk3588_vop2_mod(sc, VOP2_OVL_CTRL, 0, 4);
+	bus_write_4(sc->mem, 0xe2c, framebuffer ? 0 : 0x3ff);
+	bus_write_4(sc->mem, 0xe08, framebuffer ? 0 : 1);
+	rk3588_vop2_mod(sc, VOP2_OVL_CTRL, 2u << 30,
+	    4 | VOP2_OVL_LAYERSEL_REGDONE_IMD | VOP2_OVL_LAYERSEL_REGDONE_MASK);
 	rk3588_vop2_mod(sc, VOP2_DSP_IF_EN, (2u << 12) | 1, (3u << 12) | 1);
 	rk3588_vop2_mod(sc, VOP2_DSP_IF_POL, (1u << 28) | (3u << 8),
 	    (1u << 28) | (7u << 8));
+	if (framebuffer) {
+		/* One display owner: route Cluster0's existing DMA window to VP2. */
+		rk3588_vop2_mod(sc, VOP2_SYS_PD_CTRL, 0, VOP2_PD_ENABLE_MASK);
+		for (i = 0; i < 1000; i++) {
+			if ((bus_read_4(sc->mem, VOP2_SYS_STATUS0) & VOP2_PD_STATUS_MASK) == 0)
+				break;
+			DELAY(50);
+		}
+		if (i == 1000) {
+			error = ETIMEDOUT;
+			goto fail;
+		}
+		for (i = 0; i < nitems(rk3588_vop2_window_enable_regs); i++)
+			rk3588_vop2_mod(sc, rk3588_vop2_window_enable_regs[i], 0, 1);
+		bus_write_4(sc->mem, VOP2_OVL_LAYER_SEL, VOP2_OVL_LAYER_SEL_LINUX);
+		bus_write_4(sc->mem, VOP2_OVL_PORT_SEL, 0xa0527088);
+
+	}
 	sc->dp_test_active = true;
 	bus_write_4(sc->mem, VOP2_REG_CFG_DONE, (1u << 15) | (1u << 18) | 4);
 	rk3588_vop2_mod(sc, 0xe00, 0, 1u << 31);
@@ -1527,7 +1568,71 @@ rk3588_vop2_dp_colorbar(int enable)
 		error = ETIMEDOUT;
 		goto fail;
 	}
-	device_printf(sc->dev, "VP2 DP0 %ux%u colorbar DCLK=%ju Hz frame=%#x\n",
+	if (framebuffer) {
+		/* Route migration must latch before programming its new VP's window. */
+		if (bus_read_4(sc->mem, VOP2_OVL_PORT_SEL) != 0xa0527088) {
+			error = EIO;
+			goto fail;
+		}
+		bus_write_4(sc->mem, VOP2_CLUSTER0_MIX_SRC_COLOR,
+		    VOP2_CLUSTER0_MIX_SRC_COLOR_LINUX);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_MIX_DST_COLOR,
+		    VOP2_CLUSTER0_MIX_DST_COLOR_LINUX);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_MIX_SRC_ALPHA,
+		    VOP2_CLUSTER0_MIX_SRC_ALPHA_LINUX);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_MIX_DST_ALPHA,
+		    VOP2_CLUSTER0_MIX_DST_ALPHA_LINUX);
+		bus_write_4(sc->mem, VOP2_CLUSTER_DLY_NUM,
+		    VOP2_CLUSTER_DLY_NUM_LINUX);
+		bus_write_4(sc->mem, VOP2_SMART_DLY_NUM,
+		    VOP2_SMART_DLY_NUM_LINUX);
+
+		bus_write_4(sc->mem, VOP2_CLUSTER0_CTRL, 0);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_CTRL0, 0);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN1_CTRL0, 0);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_CTRL1, 0);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_CTRL2,
+		    VOP2_CLUSTER0_WIN0_AXI_IDS);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_YRGB_MST,
+		    (uint32_t)sc->fb_addr);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_CBR_MST, 0);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_VIR,
+		    sc->fb_stride / sizeof(uint32_t));
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_ACT_INFO,
+		    sc->fb_window_info);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_DSP_INFO,
+		    sc->fb_window_info);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_DSP_ST, 0);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_SCL_FACTOR, 0);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_AFBCD_OUTPUT,
+		    VOP2_CLUSTER0_AFBCD_AUTOGATE);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_AFBCD_CTRL,
+		    VOP2_CLUSTER0_AFBCD_HALF_BLOCK);
+		bus_dmamap_sync(sc->fb_tag, sc->fb_map, BUS_DMASYNC_PREWRITE);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_WIN0_CTRL0,
+		    VOP2_CLUSTER0_WIN0_ENABLE);
+		bus_write_4(sc->mem, VOP2_CLUSTER0_CTRL, VOP2_CLUSTER0_ENABLE);
+		bus_write_4(sc->mem, 0x0c4, (1u << 16) | 1);
+		bus_write_4(sc->mem, VOP2_REG_CFG_DONE, (1u << 15) | (1u << 18) | 4);
+		for (i = 0; i < 2000; i++) {
+			if ((bus_read_4(sc->mem, 0x0cc) & 1) != 0)
+				break;
+			DELAY(50);
+		}
+		if (i == 2000 || bus_read_4(sc->mem, VOP2_CLUSTER0_WIN0_YRGB_MST) != sc->fb_addr ||
+		    bus_read_4(sc->mem, VOP2_CLUSTER0_WIN0_CTRL0) != VOP2_CLUSTER0_WIN0_ENABLE) {
+			error = EIO;
+			goto fail;
+		}
+	}
+	if (framebuffer && !sc->dp_fb_registered) {
+		rk3588_vop2_fb_register(sc);
+		error = sc->fb_error;
+		if (error != 0)
+			goto fail;
+		sc->dp_fb_registered = true;
+	}
+	device_printf(sc->dev, "VP2 DP0 %ux%u output DCLK=%ju Hz frame=%#x\n",
 	    m->width, m->height, (uintmax_t)rate, bus_read_4(sc->mem, 0x0cc));
 	device_printf(sc->dev, "VP2 DP0 ctrl=%#x clock=%#x interface=%#x polarity=%#x\n",
 	    bus_read_4(sc->mem, 0xe00), bus_read_4(sc->mem, 0xe0c),
@@ -1541,6 +1646,18 @@ fail:
 out:
 	sx_xunlock(&sc->dp_test_lock);
 	return (error);
+}
+
+int
+rk3588_vop2_dp_colorbar(int mode)
+{
+	return (rk3588_vop2_dp_output(mode, false));
+}
+
+int
+rk3588_vop2_dp_framebuffer(int mode)
+{
+	return (rk3588_vop2_dp_output(mode, true));
 }
 
 static int
@@ -2289,6 +2406,37 @@ rk3588_vop2_configure_mode(int port)
 	    register_fb ? sc->fb_error : 0);
 }
 
+static int
+rk3588_vop2_dp_snapshot(SYSCTL_HANDLER_ARGS)
+{
+	static const unsigned offsets[] = {
+		0x000, 0x00c, 0x028, 0x034, 0x060, 0x600, 0x604, 0x608,
+		0x610, 0x614, 0x618, 0x61c, 0xe00, 0xe08, 0xe0c, 0xe48,
+		0xe4c, 0xe50, 0xe54, 0x1000, 0x1004, 0x1008, 0x1010,
+		0x1018, 0x1020, 0x1024, 0x1100
+	};
+	struct rk3588_vop2_softc *sc = arg1;
+	uint32_t data[nitems(offsets)];
+	unsigned i;
+	int error;
+
+	error = priv_check(req->td, PRIV_DRIVER);
+	if (error != 0)
+		return (error);
+	sx_xlock(&sc->dp_test_lock);
+	if (!sc->dp_fb_registered)
+		error = ENXIO;
+	else if (arg2 == 1)
+		error = SYSCTL_OUT(req, sc->fb_vaddr, sc->fb_size);
+	else {
+		for (i = 0; i < nitems(offsets); i++)
+			data[i] = bus_read_4(sc->mem, offsets[i]);
+		error = SYSCTL_OUT(req, data, sizeof(data));
+	}
+	sx_xunlock(&sc->dp_test_lock);
+	return (error);
+}
+
 static void
 rk3588_vop2_add_sysctls(struct rk3588_vop2_softc *sc)
 {
@@ -2297,6 +2445,14 @@ rk3588_vop2_add_sysctls(struct rk3588_vop2_softc *sc)
 
 	ctx = device_get_sysctl_ctx(sc->dev);
 	children = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
+	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "dp_scanout_regs",
+	    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    rk3588_vop2_dp_snapshot, "S,dp_scanout", "Root-only live DP scanout registers");
+	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "dp_framebuffer_snapshot",
+	    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 1,
+	    rk3588_vop2_dp_snapshot, "S,dp_framebuffer", "Root-only console buffer snapshot");
+	SYSCTL_ADD_BOOL(ctx, children, OID_AUTO, "dp_framebuffer", CTLFLAG_RD,
+	    &sc->dp_fb_registered, 0, "DP console framebuffer registered");
 	SYSCTL_ADD_INT(ctx, children, OID_AUTO, "attempted", CTLFLAG_RD,
 	    &sc->attempted, 0, "Selected-mode programming was attempted");
 	SYSCTL_ADD_INT(ctx, children, OID_AUTO, "configured", CTLFLAG_RD,
@@ -2418,7 +2574,7 @@ rk3588_vop2_probe(device_t dev)
 	if (!ofw_bus_status_okay(dev) ||
 	    !ofw_bus_is_compatible(dev, "rockchip,rk3588-vop"))
 		return (ENXIO);
-	device_set_desc(dev, "Rockchip RK3588 VOP2 HDMI0 output");
+	device_set_desc(dev, "Rockchip RK3588 VOP2 display controller");
 	return (BUS_PROBE_DEFAULT);
 }
 

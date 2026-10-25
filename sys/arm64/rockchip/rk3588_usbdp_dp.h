@@ -53,6 +53,9 @@ rk3588_usbdp_dp_lane(int flip, unsigned logical)
 int rk3588_usbdp_dp_set_drive(device_t dev, const uint8_t drive[4]);
 int rk3588_usbdp_dp_set_rate(device_t dev, unsigned rate);
 unsigned rk3588_usbdp_dp_lane_count(device_t dev);
+bool rk3588_usbdp_dp_ready(device_t dev);
+int rk3588_usbdp_dp_register(device_t phy,
+    int (*handler)(void *, bool, bool), void *arg);
 #endif
 
 #endif

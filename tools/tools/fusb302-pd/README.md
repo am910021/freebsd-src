@@ -195,3 +195,33 @@ Primary hardware references used for independently written BSD code:
   `drivers/gpu/drm/rockchip/rockchip_drm_vop2.c` (register semantics).
 No Linux driver implementation was copied or relicensed. Existing FreeBSD
 DRM DP helpers are reused for training status/adjustment decoding.
+
+## Automatic native display (V2637)
+
+A connector with `freebsd,displayport-auto` opts into fixed5V PD and
+automatic pinC/D Configure; `hw.usb.fusb302.pd_enable=0` remains an
+explicit override. Without board opt-in the previous manual/default
+behavior is preserved. The DP0 controller node must be enabled and set
+`freebsd,auto-enable`; NanoPC's board DTS supplies both policies.
+
+Actual partner HPD starts a bounded worker. It selects advertised1080p60
+or4K30 fitting the negotiated lanes and starts native VOP2 framebuffer
+console rather than colorbar. `auto_active`, `auto_error`, `auto_attempts`
+and `dp_framebuffer` expose status. Diagnostic video/training writes are
+rejected while automatic ownership is enabled.
+
+HPDlow stops scanout; HPDhigh retrains/restarts without a user command.
+Type-C detach quiesces display before releasing PHY/VCONN/USB resources.
+Shutdown rejects new work and stops scanout/link before returning.
+Preserve USB3 onpinD; do not force pinC over an attached SuperSpeed
+device. Console framebuffer allocation survives disconnect. Existing
+HDMI ownership remains protected; independent multi-display/DPDRM/audio
+is outside this implementation.
+
+Root-only driver-owned framebuffer/register snapshots support validation
+without raw physical memory access; non-root readers obtain no data.
+V2636 tested both orientations, HDMI stop/recovery, full Type-C cleanup
+and quietemptyport, plusUSB3 read/write/hash/restore with4K30 console
+and receiver/nativeframebuffer pixel equality. V2637 adds shutdown
+quiesce and corrects legacy diagnostic descriptions; confirm reboot
+behavior before promoting it.

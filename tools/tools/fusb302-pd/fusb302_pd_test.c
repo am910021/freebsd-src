@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include <dev/usb/typec/fusb302_pd.h>
 #include <arm64/rockchip/rk3588_usbdp_dp.h>
 #include <arm64/rockchip/rk3588_dp_aux.h>
@@ -233,6 +234,42 @@ main(void)
 	assert(!fusb_pd_dp_sink_mode(0x00000406));
 	assert(fusb_pd_dp_sink_mode(0x00000805));
 	assert(!fusb_pd_dp_sink_mode(0x00000001));
+	{
+		uint8_t edid[256] = {0};
+		assert(rk3588_dp_edid_modes(NULL, 256) == 0);
+		assert(rk3588_dp_edid_modes(edid, 127) == 0);
+		assert(rk3588_dp_edid_modes(edid, 256) == 0);
+		edid[128] = 2; edid[130] = 7;
+		edid[132] = 0x42; edid[133] = 16; edid[134] = 95;
+		assert(rk3588_dp_edid_modes(edid, 256) == 3);
+		edid[133] |= 0x80;
+		assert(rk3588_dp_edid_modes(edid, 256) == 3);
+		edid[134] = 97; /* 4K60 cannot be substituted with 4K30. */
+		assert(rk3588_dp_edid_modes(edid, 256) == 1);
+		edid[130] = 6; /* Truncated SVD block. */
+		assert(rk3588_dp_edid_modes(edid, 256) == 0);
+		edid[130] = 128;
+		assert(rk3588_dp_edid_modes(edid, 256) == 0);
+		memset(edid, 0, sizeof(edid));
+		for (unsigned mode = 1; mode <= 2; mode++) {
+			const struct rk3588_dp_test_mode *m = rk3588_dp_test_mode(mode);
+			uint8_t *d = edid + 54;
+			unsigned hblank = m->htotal - m->width, vblank = m->vtotal - m->height;
+			memset(d, 0, 18);
+			d[0] = m->clock / 10000; d[1] = (m->clock / 10000) >> 8;
+			d[2] = m->width; d[3] = hblank;
+			d[4] = ((m->width >> 8) << 4) | (hblank >> 8);
+			d[5] = m->height; d[6] = vblank;
+			d[7] = ((m->height >> 8) << 4) | (vblank >> 8);
+			d[8] = m->hfront; d[9] = m->hsync;
+			d[10] = (m->vfront << 4) | m->vsync;
+			assert(rk3588_dp_edid_modes(edid, 128) == (1u << (mode - 1)));
+			d[17] = 0x80;
+			assert(rk3588_dp_edid_modes(edid, 128) == 0);
+			d[17] = 0; d[8]++;
+			assert(rk3588_dp_edid_modes(edid, 128) == 0);
+		}
+	}
 	puts("fusb302 PD validation: PASS");
 	return (0);
 }

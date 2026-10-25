@@ -103,6 +103,8 @@ struct rk3588_usbdp_softc {
 	unsigned	dp_pll_status;
 	unsigned	dp_rate;
 	int		dp_hpd;
+	int		(*dp_hpd_handler)(void *, bool, bool);
+	void		*dp_hpd_arg;
 };
 
 static char *rk3588_usbdp_clk_names[] = {
@@ -776,12 +778,52 @@ rk3588_usbdp_set_hpd_locked(device_t dev, int level, int irq)
 	return (error);
 }
 
+/* Optional DP consumer: kernels without the DP driver retain USB behavior. */
+int
+rk3588_usbdp_dp_register(device_t dev,
+    int (*handler)(void *, bool, bool), void *arg)
+{
+	struct rk3588_usbdp_softc *sc;
+
+	if (dev == NULL || handler == NULL || !device_is_attached(dev) ||
+	    !ofw_bus_is_compatible(dev, "rockchip,rk3588-usbdp-phy"))
+		return (ENXIO);
+	sc = device_get_softc(dev);
+	sx_xlock(&sc->io_lock);
+	if (sc->dp_hpd_handler != NULL) {
+		sx_xunlock(&sc->io_lock);
+		return (EBUSY);
+	}
+	sc->dp_hpd_handler = handler;
+	sc->dp_hpd_arg = arg;
+	sx_xunlock(&sc->io_lock);
+	return (0);
+}
+
+static int
+rk3588_usbdp_notify(struct rk3588_usbdp_softc *sc, bool high, bool irq)
+{
+	int (*handler)(void *, bool, bool);
+	void *arg;
+
+	sx_xlock(&sc->io_lock);
+	handler = sc->dp_hpd_handler;
+	arg = sc->dp_hpd_arg;
+	sx_xunlock(&sc->io_lock);
+	return (handler != NULL ? handler(arg, high, irq) : 0);
+}
+
 static int
 rk3588_usbdp_set_orientation(device_t dev, enum typec_orientation orientation)
 {
 	struct rk3588_usbdp_softc *sc = device_get_softc(dev);
 	int error;
 
+	if (orientation == TYPEC_ORIENTATION_NONE) {
+		error = rk3588_usbdp_notify(sc, false, false);
+		if (error != 0)
+			return (error);
+	}
 	sx_xlock(&sc->io_lock);
 	error = rk3588_usbdp_set_orientation_locked(dev, orientation);
 	sx_xunlock(&sc->io_lock);
@@ -794,6 +836,11 @@ rk3588_usbdp_set_mux(device_t dev, enum typec_mux_mode mode)
 	struct rk3588_usbdp_softc *sc = device_get_softc(dev);
 	int error;
 
+	if (mode == TYPEC_MUX_USB) {
+		error = rk3588_usbdp_notify(sc, false, false);
+		if (error != 0)
+			return (error);
+	}
 	sx_xlock(&sc->io_lock);
 	error = rk3588_usbdp_set_mux_locked(dev, mode);
 	sx_xunlock(&sc->io_lock);
@@ -809,7 +856,25 @@ rk3588_usbdp_set_hpd(device_t dev, int level, int irq)
 	sx_xlock(&sc->io_lock);
 	error = rk3588_usbdp_set_hpd_locked(dev, level, irq);
 	sx_xunlock(&sc->io_lock);
+	if (error == 0)
+		error = rk3588_usbdp_notify(sc, level != 0, irq != 0);
 	return (error);
+}
+
+bool
+rk3588_usbdp_dp_ready(device_t dev)
+{
+	struct rk3588_usbdp_softc *sc;
+	bool ready;
+
+	if (dev == NULL || !device_is_attached(dev) ||
+	    !ofw_bus_is_compatible(dev, "rockchip,rk3588-usbdp-phy"))
+		return (false);
+	sc = device_get_softc(dev);
+	sx_xlock(&sc->io_lock);
+	ready = sc->enabled && sc->dp_active && sc->dp_hpd;
+	sx_xunlock(&sc->io_lock);
+	return (ready);
 }
 
 unsigned

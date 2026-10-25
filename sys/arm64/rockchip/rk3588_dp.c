@@ -14,6 +14,7 @@
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/taskqueue.h>
 
 #include <machine/bus.h>
 #include <dev/extres/clk/clk.h>
@@ -64,6 +65,14 @@ struct rk3588_dp_softc {
 	unsigned cr_rounds;
 	unsigned eq_rounds;
 	uint8_t link_status[6];
+	struct timeout_task auto_task;
+	bool shutting_down;
+	bool auto_enabled;
+	bool auto_connected;
+	bool auto_active;
+	bool auto_retrain;
+	unsigned auto_attempts;
+	int auto_error;
 	int video_active;
 	int video_error;
 	int probe_error;
@@ -393,6 +402,8 @@ rk3588_dp_train_sysctl(SYSCTL_HANDLER_ARGS)
 		return (error);
 	if (value != 0 && value != 1)
 		return (EINVAL);
+	if (sc->auto_enabled)
+		return (EBUSY);
 	sx_xlock(&sc->lock);
 	error = rk3588_dp_video_stop(sc);
 	if (error == 0)
@@ -409,23 +420,16 @@ rk3588_dp_train_sysctl(SYSCTL_HANDLER_ARGS)
 }
 
 static int
-rk3588_dp_video_sysctl(SYSCTL_HANDLER_ARGS)
+rk3588_dp_set_video(struct rk3588_dp_softc *sc, int value, bool framebuffer)
 {
-	struct rk3588_dp_softc *sc;
 	const struct rk3588_dp_test_mode *m;
-	int value, error;
+	int error;
 
-	sc = arg1;
-	sx_xlock(&sc->lock);
-	value = sc->video_active;
-	sx_xunlock(&sc->lock);
-	error = sysctl_handle_int(oidp, &value, 0, req);
-	if (error != 0 || req->newptr == NULL)
-		return (error);
+	sx_assert(&sc->lock, SA_XLOCKED);
 	m = rk3588_dp_test_mode(value);
 	if (value != 0 && m == NULL)
 		return (EINVAL);
-	sx_xlock(&sc->lock);
+	error = 0;
 	if (!value) {
 		error = rk3588_dp_video_stop(sc);
 		goto out;
@@ -436,7 +440,8 @@ rk3588_dp_video_sysctl(SYSCTL_HANDLER_ARGS)
 		goto out;
 	}
 	/* Establish the pixel input before programming the DP stream. */
-	error = rk3588_vop2_dp_colorbar(value);
+	error = framebuffer ? rk3588_vop2_dp_framebuffer(value) :
+	    rk3588_vop2_dp_colorbar(value);
 	if (error != 0) {
 		(void)rk3588_vop2_dp_colorbar(0);
 		(void)rk3588_dp_stop_link(sc);
@@ -465,8 +470,104 @@ rk3588_dp_video_sysctl(SYSCTL_HANDLER_ARGS)
 	sc->video_active = value;
 out:
 	sc->video_error = error;
-	device_printf(sc->dev, "colorbar mode=%d error=%d stream=%#x\n",
+	device_printf(sc->dev, "video mode=%d error=%d stream=%#x\n",
 	    sc->video_active, error, bus_read_4(sc->mem, DP_VIDEO));
+	return (error);
+}
+
+static int
+rk3588_dp_video_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rk3588_dp_softc *sc;
+	int value, error;
+
+	sc = arg1;
+	sx_xlock(&sc->lock);
+	value = sc->video_active;
+	sx_xunlock(&sc->lock);
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	sx_xlock(&sc->lock);
+	error = sc->auto_enabled ? EBUSY : rk3588_dp_set_video(sc, value, false);
+	sx_xunlock(&sc->lock);
+	return (error);
+}
+
+static void
+rk3588_dp_auto_worker(void *arg, int pending)
+{
+	struct rk3588_dp_softc *sc = arg;
+	unsigned modes, mode, lanes;
+	int error;
+
+	sx_xlock(&sc->lock);
+	if (sc->shutting_down || !sc->auto_connected ||
+	    (sc->auto_active && !sc->auto_retrain))
+		goto out;
+	sc->auto_retrain = false;
+	sc->auto_attempts++;
+	error = rk3588_dp_video_stop(sc);
+	sc->auto_active = false;
+	if (error == 0 && !rk3588_usbdp_dp_ready(sc->phy_dev))
+		error = ENXIO;
+	if (error == 0)
+		error = rk3588_dp_probe_sink(sc);
+	sc->probe_error = error;
+	mode = 0;
+	if (error == 0) {
+		modes = rk3588_dp_edid_modes(sc->edid, sc->edid_len);
+		lanes = rk3588_usbdp_dp_lane_count(sc->phy_dev);
+		for (mode = 2; mode != 0; mode--)
+			if ((modes & (1u << (mode - 1))) != 0 &&
+			    rk3588_dp_test_rate(lanes, sc->dpcd[1],
+			    rk3588_dp_test_mode(mode)->clock) != 0)
+				break;
+		error = mode == 0 ? EOPNOTSUPP : rk3588_dp_set_video(sc, mode, true);
+	}
+	sc->auto_error = error;
+	if (error == 0) {
+		sc->auto_active = true;
+		device_printf(sc->dev, "automatic framebuffer %ux%u active\n",
+		    rk3588_dp_test_mode(mode)->width, rk3588_dp_test_mode(mode)->height);
+	} else if (error != EOPNOTSUPP && error != EBUSY && sc->auto_attempts < 10)
+		taskqueue_enqueue_timeout(taskqueue_thread, &sc->auto_task, MAX(1, hz / 4));
+	else
+		device_printf(sc->dev, "automatic display stopped: %d\n", error);
+out:
+	sx_xunlock(&sc->lock);
+}
+
+/* Called without the PHY lock; stop scanout before its resources go away. */
+static int
+rk3588_dp_hpd_changed(void *arg, bool high, bool irq)
+{
+	struct rk3588_dp_softc *sc = arg;
+	int error = 0;
+
+	if (!sc->auto_enabled)
+		return (0);
+	sx_xlock(&sc->lock);
+	if (sc->shutting_down) {
+		sx_xunlock(&sc->lock);
+		return (0);
+	}
+	if (!high) {
+		sc->auto_connected = false;
+		(void)taskqueue_cancel_timeout(taskqueue_thread, &sc->auto_task, NULL);
+		error = rk3588_dp_video_stop(sc);
+		if (error == 0) {
+			(void)rk3588_dp_stop_link(sc);
+			sc->auto_active = false;
+		}
+	} else {
+		if (!sc->auto_connected || irq) {
+			sc->auto_attempts = 0;
+			sc->auto_retrain = true;
+		}
+		sc->auto_connected = true;
+		taskqueue_enqueue_timeout(taskqueue_thread, &sc->auto_task, MAX(1, hz / 10));
+	}
 	sx_xunlock(&sc->lock);
 	return (error);
 }
@@ -529,7 +630,7 @@ rk3588_dp_probe(device_t dev)
 	if (!ofw_bus_status_okay(dev) ||
 	    !ofw_bus_is_compatible(dev, "rockchip,rk3588-dp"))
 		return (ENXIO);
-	device_set_desc(dev, "RK3588 DesignWare DisplayPort AUX diagnostic");
+	device_set_desc(dev, "RK3588 DesignWare DisplayPort");
 	return (BUS_PROBE_DEFAULT);
 }
 
@@ -569,6 +670,8 @@ rk3588_dp_attach(device_t dev)
 	sc = device_get_softc(dev);
 	sc->dev = dev;
 	node = ofw_bus_get_node(dev);
+	sc->auto_enabled = OF_hasprop(node, "freebsd,auto-enable");
+	TIMEOUT_TASK_INIT(taskqueue_thread, &sc->auto_task, 0, rk3588_dp_auto_worker, sc);
 	if (OF_getencprop(node, "phys", phys, sizeof(phys)) == sizeof(phys) &&
 	    phys[1] == 6) /* RK3588 binding: provider phandle, PHY_TYPE_DP. */
 		sc->phy_dev = OF_device_from_xref(phys[0]);
@@ -646,6 +749,14 @@ rk3588_dp_attach(device_t dev)
 	DP_UINT(link_rate, "Selected DP link symbol clock in kHz");
 	DP_UINT(link_lanes, "Selected DP lane count");
 #undef DP_UINT
+	SYSCTL_ADD_BOOL(ctx, children, OID_AUTO, "auto_enabled", CTLFLAG_RD,
+	    &sc->auto_enabled, 0, "Automatic framebuffer policy enabled");
+	SYSCTL_ADD_BOOL(ctx, children, OID_AUTO, "auto_active", CTLFLAG_RD,
+	    &sc->auto_active, 0, "Automatic framebuffer output active");
+	SYSCTL_ADD_INT(ctx, children, OID_AUTO, "auto_error", CTLFLAG_RD,
+	    &sc->auto_error, 0, "Last automatic output errno");
+	SYSCTL_ADD_UINT(ctx, children, OID_AUTO, "auto_attempts", CTLFLAG_RD,
+	    &sc->auto_attempts, 0, "Bounded attempts since HPD change");
 	SYSCTL_ADD_INT(ctx, children, OID_AUTO, "probe_error", CTLFLAG_RD,
 	    &sc->probe_error, 0, "Last sink probe errno");
 	SYSCTL_ADD_INT(ctx, children, OID_AUTO, "link_error", CTLFLAG_RD,
@@ -670,6 +781,13 @@ rk3588_dp_attach(device_t dev)
 	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "video_regs",
 	    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 2,
 	    rk3588_dp_data_sysctl, "S,video_regs", "Video 300..330, PHYIF, CCTL, reset");
+	if (sc->auto_enabled) {
+		error = rk3588_usbdp_dp_register(sc->phy_dev, rk3588_dp_hpd_changed, sc);
+		if (error != 0)
+			goto fail;
+		if (rk3588_usbdp_dp_ready(sc->phy_dev))
+			(void)rk3588_dp_hpd_changed(sc, true, false);
+	}
 	device_printf(dev, "ID=%#x version=%#x AUX clock=%ju Hz; video off\n",
 	    sc->core_id, sc->version, (uintmax_t)rate);
 	return (0);
@@ -679,9 +797,30 @@ fail:
 	return (error);
 }
 
+static int
+rk3588_dp_shutdown(device_t dev)
+{
+	struct rk3588_dp_softc *sc = device_get_softc(dev);
+	int error;
+
+	sx_xlock(&sc->lock);
+	sc->shutting_down = true;
+	sc->auto_connected = false;
+	(void)taskqueue_cancel_timeout(taskqueue_thread, &sc->auto_task, NULL);
+	error = rk3588_dp_video_stop(sc);
+	if (error == 0 && sc->link_trained)
+		(void)rk3588_dp_stop_link(sc);
+	sc->auto_active = false;
+	sx_xunlock(&sc->lock);
+	taskqueue_drain_timeout(taskqueue_thread, &sc->auto_task);
+	device_printf(dev, "display quiesced for shutdown: %d\n", error);
+	return (error);
+}
+
 static device_method_t rk3588_dp_methods[] = {
 	DEVMETHOD(device_probe, rk3588_dp_probe),
 	DEVMETHOD(device_attach, rk3588_dp_attach),
+	DEVMETHOD(device_shutdown, rk3588_dp_shutdown),
 	DEVMETHOD_END
 };
 

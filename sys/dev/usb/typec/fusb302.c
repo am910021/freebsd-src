@@ -85,7 +85,7 @@
 #define FUSB_PD_INT_HARDRST	0x01
 #define FUSB_PD_RX_EMPTY	0x20
 
-static int fusb_pd_enable;
+static int fusb_pd_enable = -1;
 TUNABLE_INT("hw.usb.fusb302.pd_enable", &fusb_pd_enable);
 
 enum fusb_pd_state {
@@ -155,6 +155,9 @@ struct fusb302_softc {
 	bool		pd_active;
 	bool		pd_tx_busy;
 	int		pd_enabled;
+	bool		pd_auto;
+	bool		pd_auto_attempted;
+	int		pd_auto_error;
 	int		pd_state;
 	unsigned	pd_deadline;
 	int		pd_tx_id;
@@ -184,6 +187,7 @@ struct fusb302_softc {
 static int fusb_set_disconnected(struct fusb302_softc *);
 static int fusb_start_toggle(struct fusb302_softc *);
 static void fusb_pd_worker(void *, int);
+static int fusb_pd_configure(struct fusb302_softc *, int);
 
 static const struct ofw_compat_data fusb302_compat[] = {
 	{ "fcs,fusb302", 1 },
@@ -371,6 +375,8 @@ fusb_pd_start(struct fusb302_softc *sc)
 	sc->pd_dp_status = 0;
 	sc->pd_vdm_command = sc->pd_vdm_pages = 0;
 	sc->pd_caps_attempts = 0;
+	sc->pd_auto_attempted = false;
+	sc->pd_auto_error = 0;
 	error = fusb_write(sc, FUSB_SWITCHES0,
 	    fusb_pd_cc_switches(sc->orientation, sc->cable_ra));
 	if (error == 0 && sc->cable_ra) {
@@ -556,8 +562,12 @@ fusb_pd_vdm(struct fusb302_softc *sc, const uint32_t *objects, unsigned count)
 	}
 	sc->pd_state = FUSB_PD_DONE;
 	sc->pd_vdm_command = 0;
-	if (!sc->pd_tx_busy)
+	if (!sc->pd_tx_busy) {
 		(void)taskqueue_cancel_timeout(taskqueue_thread, &sc->pd_task, NULL);
+		if (sc->pd_auto && command == FUSB_PD_USB_CONFIG &&
+		    !sc->pd_dp_requested)
+			fusb_pd_schedule(sc, 50);
+	}
 	return (0);
 }
 
@@ -893,9 +903,17 @@ fusb_pd_worker(void *arg, int pending)
 		}
 	} else if (!sc->pd_tx_busy && sc->pd_state == FUSB_PD_TRANSITION) {
 		error = fusb_pd_send(sc, FUSB_PD_PS_RDY, NULL, 0, FUSB_PD_TX_READY);
-	} else if (!sc->pd_tx_busy && sc->pd_state == FUSB_PD_DONE)
+	} else if (!sc->pd_tx_busy && sc->pd_state == FUSB_PD_DONE) {
+		if (sc->pd_auto && sc->pd_dp_entered &&
+		    !sc->pd_dp_requested && !sc->pd_auto_attempted) {
+			sc->pd_auto_attempted = true;
+			sc->pd_auto_error = fusb_pd_configure(sc, 1);
+			if (sc->pd_auto_error != 0)
+				device_printf(sc->dev, "automatic DP configure: %d; USB retained\n",
+				    sc->pd_auto_error);
+		}
 		goto out;
-	else
+	} else
 		error = fusb_pd_retry_caps(sc);
 	if (error != 0)
 		fusb_pd_fail(sc, error);
@@ -1242,7 +1260,8 @@ fusb_get_links(struct fusb302_softc *sc)
 		device_printf(sc->dev, "cannot get vbus-supply: %d\n", error);
 		return (error);
 	}
-	if (fusb_pd_enable == 1) {
+	sc->pd_auto = OF_hasprop(connector, "freebsd,displayport-auto");
+	if (fusb_pd_enable == 1 || (fusb_pd_enable < 0 && sc->pd_auto)) {
 		if (OF_getencprop(connector, "source-pdos", &sc->pd_pdo,
 		    sizeof(sc->pd_pdo)) != sizeof(sc->pd_pdo) ||
 		    !fusb_pd_fixed_5v(sc->pd_pdo)) {
@@ -1295,21 +1314,12 @@ fusb_pd_mode_sysctl(SYSCTL_HANDLER_ARGS)
 }
 
 static int
-fusb_pd_config_sysctl(SYSCTL_HANDLER_ARGS)
+fusb_pd_configure(struct fusb302_softc *sc, int value)
 {
-	struct fusb302_softc *sc;
-	int value, error, restore_error;
+	int error, restore_error;
 
-	sc = arg1;
-	sx_xlock(&sc->io_lock);
-	value = sc->pd_dp_configured;
-	sx_xunlock(&sc->io_lock);
-	error = sysctl_handle_int(oidp, &value, 0, req);
-	if (error != 0 || req->newptr == NULL)
-		return (error);
-	if (value != 0 && value != 1)
-		return (EINVAL);
-	sx_xlock(&sc->io_lock);
+	sx_assert(&sc->io_lock, SA_XLOCKED);
+	error = 0;
 	if (!sc->pd_active || !sc->pd_dp_entered ||
 	    !fusb_pd_dp_sink_mode(sc->pd_dp_mode)) {
 		error = ENXIO;
@@ -1352,6 +1362,26 @@ fusb_pd_config_sysctl(SYSCTL_HANDLER_ARGS)
 	if (error != 0)
 		fusb_pd_fail(sc, error);
 out:
+	return (error);
+}
+
+static int
+fusb_pd_config_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct fusb302_softc *sc;
+	int value, error;
+
+	sc = arg1;
+	sx_xlock(&sc->io_lock);
+	value = sc->pd_dp_configured;
+	sx_xunlock(&sc->io_lock);
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (value != 0 && value != 1)
+		return (EINVAL);
+	sx_xlock(&sc->io_lock);
+	error = fusb_pd_configure(sc, value);
 	sx_xunlock(&sc->io_lock);
 	return (error);
 }
@@ -1378,6 +1408,10 @@ fusb302_add_sysctls(struct fusb302_softc *sc)
 	    &sc->invalid_count, 0, "Rejected TOGDONE count");
 	SYSCTL_ADD_INT(ctx, children, OID_AUTO, "error_count", CTLFLAG_RD,
 	    &sc->error_count, 0, "Controller and role lifecycle error count");
+	SYSCTL_ADD_BOOL(ctx, children, OID_AUTO, "pd_auto", CTLFLAG_RD,
+	    &sc->pd_auto, 0, "Connector requests automatic DP configuration");
+	SYSCTL_ADD_INT(ctx, children, OID_AUTO, "pd_auto_error", CTLFLAG_RD,
+	    &sc->pd_auto_error, 0, "Last automatic DP Configure errno");
 	SYSCTL_ADD_INT(ctx, children, OID_AUTO, "pd_enabled", CTLFLAG_RD,
 	    &sc->pd_enabled, 0, "Experimental fixed-5V PD source enabled");
 	SYSCTL_ADD_INT(ctx, children, OID_AUTO, "pd_state", CTLFLAG_RD,
