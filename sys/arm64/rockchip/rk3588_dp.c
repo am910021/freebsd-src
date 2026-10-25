@@ -580,6 +580,7 @@ static int
 rk3588_dp_probe_sysctl(SYSCTL_HANDLER_ARGS)
 {
 	struct rk3588_dp_softc *sc;
+	uint8_t status[6];
 	int value, error;
 
 	sc = arg1;
@@ -596,6 +597,13 @@ rk3588_dp_probe_sysctl(SYSCTL_HANDLER_ARGS)
 	    "EDID=%u bytes commands=%u defers=%u status=%#x\n", error,
 	    sc->dpcd[0], sc->dpcd[1], sc->dpcd[2], sc->edid_len,
 	    sc->aux_commands, sc->aux_defers, sc->aux_status);
+	if (error == 0 && sc->video_active) {
+		error = rk3588_dp_aux(sc, 9, 0x202, status, sizeof(status));
+		if (error == 0)
+			device_printf(sc->dev, "live link=%02x/%02x align=%02x sink=%02x "
+			    "adjust=%02x/%02x interrupt=%#x\n", status[0], status[1],
+			    status[2], status[3], status[4], status[5], sc->interrupt_status);
+	}
 	sx_xunlock(&sc->lock);
 	return (error);
 }
